@@ -7,7 +7,7 @@ const SUGGESTIONS = [
   "Explain the code that processes an API request.",
 ];
 
-export default function ChatWidget({ reportId, projectName, standalone = false }) {
+export default function ChatWidget({ reportId, projectName, provider = "groq", standalone = false }) {
   const [question, setQuestion] = useState("");
   const [loading, setLoading] = useState(false);
   const [messages, setMessages] = useState([]);
@@ -32,6 +32,7 @@ export default function ChatWidget({ reportId, projectName, standalone = false }
     const chatUrl = new URL(window.location.href);
     chatUrl.searchParams.set("chatProject", reportId);
     chatUrl.searchParams.set("projectName", projectName);
+    chatUrl.searchParams.set("provider", provider);
     const popup = window.open(
       chatUrl.toString(),
       `docpilot-chat-${reportId}`,
@@ -58,7 +59,7 @@ export default function ChatWidget({ reportId, projectName, standalone = false }
           { role: "user", content: message.question },
           { role: "assistant", content: message.answer },
         ]);
-      const payload = await askRepository(reportId, { question: text, history });
+      const payload = await askRepository(reportId, { question: text, history, provider });
       setMessages((current) => [...current, { question: text, ...payload }]);
     } catch (err) {
       setMessages((current) => [...current, { question: text, error: err.message }]);

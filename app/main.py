@@ -19,7 +19,7 @@ from git import GitCommandError, InvalidGitRepositoryError, Repo
 from pydantic import BaseModel, Field
 
 from .docx_builder import build_report
-from .llm import chat_model, configured_groq_models, generate_narrative_sections, generate_uml_diagrams, groq_key_source, llm_provider, llm_ready, parse_bullets, parse_labeled_paragraphs, report_model_assignments, resolve_model
+from .llm import chat_model, configured_groq_models, generate_narrative_sections, generate_uml_diagrams, groq_key_source, llm_provider, llm_provider_context, llm_ready, parse_bullets, parse_labeled_paragraphs, report_model_assignments, resolve_model
 from .uml import render_plantuml_png
 from .parser import analyze_repository
 from .rag import build_index, build_project_overview, delete_project_index, index_exists, load_index, retrieve
@@ -63,6 +63,7 @@ class AnalyzeRequest(BaseModel):
     team_members: str | None = Field(default=None, description="Optional, one per line or comma-separated.")
     guide_name: str | None = None
     college_name: str | None = None
+    provider: Literal["groq", "ollama"] | None = None
 
 
 class AnalyzeResponse(BaseModel):
@@ -111,6 +112,7 @@ class ChatTurn(BaseModel):
 class ChatRequest(BaseModel):
     question: str = Field(min_length=3, max_length=2000)
     history: list[ChatTurn] = Field(default_factory=list, max_length=8)
+    provider: Literal["groq", "ollama"] | None = None
 
 
 class ChatResponse(BaseModel):
@@ -139,15 +141,19 @@ async def frontend() -> FileResponse:
 
 
 @app.get("/api/status")
-async def status() -> dict[str, object]:
+async def status(provider: Literal["groq", "ollama"] | None = None) -> dict[str, object]:
     """Only confirms configuration; secrets are never returned to a browser."""
-    ready, model, error = await llm_ready()
+    selected_provider = provider or llm_provider()
+    with llm_provider_context(selected_provider):
+        ready, model, error = await llm_ready()
+        models = configured_groq_models()
+        report_models = report_model_assignments(model)
     groq_configured = bool(os.environ.get("GROQ_API_KEY"))
     return {
-        "provider": llm_provider(),
+        "provider": selected_provider,
         "model": model,
-        "report_models": report_model_assignments(model),
-        "models": configured_groq_models(),
+        "report_models": report_models,
+        "models": models,
         "llm_configured": ready,
         "llm_status": error,
         "groq_configured": groq_configured,
@@ -269,7 +275,9 @@ async def save_project(payload: SaveProjectRequest) -> dict[str, str]:
 
 
 @app.get("/api/projects/{project_id}/report", response_model=AnalyzeResponse)
-async def load_saved_report(project_id: str) -> AnalyzeResponse:
+async def load_saved_report(
+    project_id: str, provider: Literal["groq", "ollama"] | None = None,
+) -> AnalyzeResponse:
     if not re.fullmatch(r"[a-f0-9]{12}", project_id):
         raise HTTPException(status_code=422, detail="Invalid project ID.")
     saved_projects = _read_saved_projects()
@@ -281,10 +289,14 @@ async def load_saved_report(project_id: str) -> AnalyzeResponse:
     project = saved_projects[project_id]
     try:
         repository_url = project.get("repository_url", "")
+        requested_provider = provider or llm_provider()
+        cached_signature = json.loads(cached.get("request_signature", "{}"))
+        provider_changed = cached_signature.get("provider", "groq") != requested_provider
         repository_path = SYNC_ROOT / project_id
         repository_commit = Repo(repository_path).head.commit.hexsha if repository_path.exists() else None
         if (
-            await asyncio.to_thread(_repository_has_updates, repository_url)
+            provider_changed
+            or await asyncio.to_thread(_repository_has_updates, repository_url)
             or cached.get("source_commit") != repository_commit
         ):
             title_page = cached["response"].get("title_page", {})
@@ -294,6 +306,7 @@ async def load_saved_report(project_id: str) -> AnalyzeResponse:
                 team_members=", ".join(title_page.get("team_members", [])),
                 guide_name=title_page.get("guide_name"),
                 college_name=title_page.get("college_name"),
+                provider=provider,
             )
             return await analyze(request)
     except Exception as error:
@@ -320,12 +333,17 @@ async def _process_github_push(repository_url: str, payload: dict) -> None:
         cached = _read_report_cache(project_id)
         if saved_project and cached:
             title_page = cached.get("response", {}).get("title_page", {})
+            try:
+                saved_provider = json.loads(cached.get("request_signature", "{}")).get("provider")
+            except (TypeError, json.JSONDecodeError):
+                saved_provider = None
             await analyze(AnalyzeRequest(
                 repository_url=repository_url,
                 project_name=saved_project.get("project_name"),
                 team_members=", ".join(title_page.get("team_members", [])),
                 guide_name=title_page.get("guide_name"),
                 college_name=title_page.get("college_name"),
+                provider=saved_provider,
             ))
         logger.info("GitHub push synchronized %s at %s", repository_url, payload.get("after", "unknown commit"))
     except Exception:
@@ -362,6 +380,7 @@ async def analyze(payload: AnalyzeRequest) -> AnalyzeResponse:
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
     report_id = job_id_for(clone_url)
+    selected_provider = payload.provider or llm_provider()
     output_path = OUTPUTS / f"{report_id}.docx"
     project_name = payload.project_name or clone_url.rstrip("/").split("/")[-1].removesuffix(".git")
     request_signature = json.dumps({
@@ -369,6 +388,7 @@ async def analyze(payload: AnalyzeRequest) -> AnalyzeResponse:
         "team_members": ",".join(name.strip() for name in re.split(r"[,\n]", payload.team_members or "") if name.strip()),
         "guide_name": payload.guide_name or "Not specified",
         "college_name": payload.college_name or "Not specified",
+        "provider": selected_provider,
     }, sort_keys=True)
     cached = _read_report_cache(report_id)
     repository_path = SYNC_ROOT / report_id
@@ -388,13 +408,14 @@ async def analyze(payload: AnalyzeRequest) -> AnalyzeResponse:
         # a hybrid vector/lexical index by sync_repository().
         project_index = load_index(INDEX_ROOT / f"{report_id}.sqlite3")
         readme_excerpt = read_readme_excerpt(repository_path)
-        model = resolve_model()
-        narrative, llm_used, llm_status = await generate_narrative_sections(
-            project_name, payload.repository_url, analysis,
-            model,
-            readme_excerpt, index=project_index)
-        diagrams, diagrams_llm_used, diagrams_llm_status = await generate_uml_diagrams(
-            project_name, payload.repository_url, analysis, model, index=project_index)
+        with llm_provider_context(selected_provider):
+            model = resolve_model()
+            narrative, llm_used, llm_status = await generate_narrative_sections(
+                project_name, payload.repository_url, analysis,
+                model,
+                readme_excerpt, index=project_index)
+            diagrams, diagrams_llm_used, diagrams_llm_status = await generate_uml_diagrams(
+                project_name, payload.repository_url, analysis, model, index=project_index)
         rendered_diagrams: dict[str, Path | None] = {}
         diagram_render_errors: list[str] = []
         for diagram in diagrams["structural"] + diagrams["behavioral"]:
@@ -540,12 +561,13 @@ async def chat(project_id: str, payload: ChatRequest) -> ChatResponse:
     retrieval_query = f"{recent_user_context} {payload.question}".strip()
     chunks = retrieve(index, retrieval_query)
     from .llm import generate_grounded_answer
-    answer, llm_used, llm_status = await generate_grounded_answer(
-        payload.question,
-        chunks,
-        chat_model(),
-        history=[turn.model_dump() for turn in payload.history],
-        project_overview=build_project_overview(index),
-    )
+    with llm_provider_context(payload.provider or llm_provider()):
+        answer, llm_used, llm_status = await generate_grounded_answer(
+            payload.question,
+            chunks,
+            chat_model(),
+            history=[turn.model_dump() for turn in payload.history],
+            project_overview=build_project_overview(index),
+        )
     sources = [{"file": chunk["file"], "lines": f"{chunk['start_line']}-{chunk['end_line']}"} for chunk in chunks]
     return ChatResponse(answer=answer, llm_used=llm_used, llm_status=llm_status, sources=sources, sync_status=sync_status)

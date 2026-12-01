@@ -108,6 +108,43 @@ body {
 }
 .header-nav a:hover { color: var(--ink); }
 
+.model-controls {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.model-choice { min-width: 138px; }
+.model-choice-buttons {
+  display: inline-flex;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: rgba(255,255,255,.72);
+}
+.model-choice-buttons button {
+  border: 0;
+  border-radius: 999px;
+  padding: 6px 11px;
+  color: var(--muted);
+  background: transparent;
+  font: 600 12px var(--sans);
+  cursor: pointer;
+}
+.model-choice-buttons button.selected {
+  color: #fff;
+  background: #5145bd;
+}
+.model-choice-caption {
+  display: block;
+  max-width: 220px;
+  margin: 4px 0 0 4px;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .status-badge {
   display: inline-flex;
   align-items: center;
@@ -386,7 +423,11 @@ input:focus {
   color: var(--ink);
   padding: 14px max(24px, calc((100% - 1400px) / 2));
   border-bottom: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
+.report-model-controls { margin-left: auto; }
 .document-actions,
 .document-actions-right,
 .artifact-links {

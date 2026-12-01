@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 import os
 import re
@@ -23,10 +25,20 @@ DEFAULT_GROQ_MODEL_FAST = "openai/gpt-oss-20b"
 DEFAULT_GROQ_MODEL_QUALITY = "openai/gpt-oss-120b"
 DEFAULT_GROQ_MODEL_UML = "openai/gpt-oss-20b"
 DEFAULT_GROQ_MODEL_CHAT = "openai/gpt-oss-20b"
+_provider_override: ContextVar[str | None] = ContextVar("llm_provider_override", default=None)
 
 
 def llm_provider() -> str:
-    return os.environ.get("LLM_PROVIDER", "groq").strip().lower()
+    return (_provider_override.get() or os.environ.get("LLM_PROVIDER", "groq")).strip().lower()
+
+
+@contextmanager
+def llm_provider_context(provider: str):
+    token = _provider_override.set(provider)
+    try:
+        yield
+    finally:
+        _provider_override.reset(token)
 
 
 def groq_key_source() -> str | None:

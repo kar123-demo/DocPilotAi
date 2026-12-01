@@ -8,6 +8,7 @@ import PlantUmlDiagram from "./components/PlantUmlDiagram.jsx";
 import MetricsGrid from "./components/MetricsGrid.jsx";
 import SectionNav from "./components/SectionNav.jsx";
 import StatusBadge from "./components/StatusBadge.jsx";
+import ModelSelector from "./components/ModelSelector.jsx";
 
 const TOC = [
   "Abstract",
@@ -165,7 +166,7 @@ function SavedProjectsPanel({ projects, loading, error, onOpen, onDelete, onClos
   );
 }
 
-function Landing({ status, form, setForm, submit, busy, error, onViewProjects, showProjects, projects, projectsLoading, projectsError, onOpenProject, onDeleteProject, onCloseProjects }) {
+function Landing({ status, provider, onProviderChange, form, setForm, submit, busy, error, onViewProjects, showProjects, projects, projectsLoading, projectsError, onOpenProject, onDeleteProject, onCloseProjects }) {
   const aiReady = Boolean(status?.llm_configured);
   const update = (name, value) => setForm((current) => ({ ...current, [name]: value }));
 
@@ -180,7 +181,10 @@ function Landing({ status, form, setForm, submit, busy, error, onViewProjects, s
           <a href="#generate">Generate</a>
           <button type="button" className="nav-projects-button" onClick={onViewProjects}>My Projects</button>
         </nav>
-        <StatusBadge status={status} />
+        <div className="model-controls">
+          <ModelSelector provider={provider} onChange={onProviderChange} status={status} />
+          <StatusBadge status={status} />
+        </div>
       </header>
 
       {showProjects ? (
@@ -283,7 +287,7 @@ function Landing({ status, form, setForm, submit, busy, error, onViewProjects, s
   );
 }
 
-function ReportView({ report, onNewReport, onSaveProject, projectSaved, savingProject, saveError }) {
+function ReportView({ report, provider, status, onProviderChange, onNewReport, onSaveProject, projectSaved, savingProject, saveError }) {
   const s = report.sections;
   const navSections = useMemo(
     () => TOC.map((title) => ({ id: slug(title), title })),
@@ -301,6 +305,10 @@ function ReportView({ report, onNewReport, onSaveProject, projectSaved, savingPr
           projectSaved={projectSaved}
           savingProject={savingProject}
         />
+        <div className="model-controls report-model-controls">
+          <ModelSelector provider={provider} onChange={onProviderChange} status={status} />
+          <StatusBadge status={status} />
+        </div>
       </header>
 
       <div className="report-banner">
@@ -417,7 +425,7 @@ function ReportView({ report, onNewReport, onSaveProject, projectSaved, savingPr
           </ReportSection>
         </main>
       </div>
-      <ChatWidget reportId={report.report_id} projectName={report.project_name} />
+      <ChatWidget reportId={report.report_id} projectName={report.project_name} provider={provider} />
     </div>
   );
 }
@@ -426,6 +434,15 @@ export default function App() {
   const chatParams = new URLSearchParams(window.location.search);
   const chatProjectId = chatParams.get("chatProject");
   const chatProjectName = chatParams.get("projectName") || "Project";
+  const initialProvider = chatParams.get("provider");
+  const [provider, setProvider] = useState(() => {
+    if (initialProvider === "groq" || initialProvider === "ollama") return initialProvider;
+    try {
+      return localStorage.getItem("docpilot:model-provider") === "ollama" ? "ollama" : "groq";
+    } catch {
+      return "groq";
+    }
+  });
   const [status, setStatus] = useState(null);
   const [report, setReport] = useState(readSavedReport);
   const [busy, setBusy] = useState(false);
@@ -442,13 +459,21 @@ export default function App() {
   });
 
   useEffect(() => {
-    if (chatProjectId) return undefined;
-    getStatus()
+    getStatus(provider)
       .then(setStatus)
       .catch(() => setStatus({ llm_configured: false }));
-    getSavedProjects().then(setProjects).catch(() => setProjects([]));
+    if (!chatProjectId) getSavedProjects().then(setProjects).catch(() => setProjects([]));
     return undefined;
-  }, [chatProjectId]);
+  }, [chatProjectId, provider]);
+
+  const changeProvider = (nextProvider) => {
+    setProvider(nextProvider);
+    try {
+      localStorage.setItem("docpilot:model-provider", nextProvider);
+    } catch {
+      // Keep the selection in memory if browser storage is unavailable.
+    }
+  };
 
   useEffect(() => {
     try {
@@ -481,7 +506,7 @@ export default function App() {
     setProjectsLoading(true);
     setProjectsError("");
     try {
-      setReport(await getSavedReport(projectId));
+      setReport(await getSavedReport(projectId, provider));
       setShowProjects(false);
     } catch (err) {
       setProjectsError(err.message);
@@ -527,6 +552,7 @@ export default function App() {
         await analyzeRepository({
           ...form,
           project_name: form.project_name || null,
+          provider,
         }),
       );
     } catch (err) {
@@ -537,13 +563,16 @@ export default function App() {
   };
 
   if (chatProjectId) {
-    return <ChatWidget reportId={chatProjectId} projectName={chatProjectName} standalone />;
+    return <ChatWidget reportId={chatProjectId} projectName={chatProjectName} provider={provider} standalone />;
   }
 
   if (report) {
     return (
       <ReportView
         report={report}
+        provider={provider}
+        status={status}
+        onProviderChange={changeProvider}
         onNewReport={() => setReport(null)}
         onSaveProject={saveCurrentProject}
         projectSaved={projects.some((project) => project.report_id === report.report_id)}
@@ -556,6 +585,8 @@ export default function App() {
   return (
     <Landing
       status={status}
+      provider={provider}
+      onProviderChange={changeProvider}
       form={form}
       setForm={setForm}
       submit={submit}

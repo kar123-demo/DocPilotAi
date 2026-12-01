@@ -108,15 +108,16 @@ For fully local inference, install [Ollama](https://ollama.com), start it, and d
 
 ```powershell
 ollama pull llama3.1:8b
-$env:LLM_PROVIDER = "ollama"
 $env:OLLAMA_MODEL = "llama3.1:8b"
 # Optional when Ollama runs on another host:
 $env:OLLAMA_BASE_URL = "http://127.0.0.1:11434"
 ```
 
-Set `LLM_PROVIDER=ollama` in the project `.env` to persist this choice (the backend loads `.env` on startup).
-Ollama is checked for availability
-and for the configured model before use. For separate local models, set `OLLAMA_MODEL_QUALITY`,
+The app's model selector switches each report or chat request between **AI** (Groq) and **Local** (Ollama),
+and remembers the selection in the browser. Ollama must be reachable from the backend; installing it on your PC
+does not make it reachable from a backend deployed in Render. Ollama is checked for availability and for the
+configured model before use. `LLM_PROVIDER` sets the default for API requests that omit a provider. For separate
+local models, set `OLLAMA_MODEL_QUALITY`,
 `OLLAMA_MODEL_FAST`, `OLLAMA_MODEL_UML`, and `OLLAMA_MODEL_CHAT`.
 
 To use Groq, create a Groq API key and put it in `GROQ_API_KEY` in the project `.env`. Restart FastAPI after
