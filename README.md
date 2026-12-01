@@ -97,7 +97,8 @@ When `DATABASE_URL` is unset, the app uses its local SQLite index for developmen
 configure a GitHub repository webhook pointing to `https://YOUR_PUBLIC_HOST/api/webhooks/github`. Set the same
 random secret in the GitHub webhook settings and `GITHUB_WEBHOOK_SECRET` in the backend `.env`; choose JSON content
 and the **Pushes** event. GitHub must be able to reach this HTTPS endpoint. The handler verifies GitHub's HMAC
-signature, refreshes the clone and search index, and rebuilds the saved report when one exists. Without a webhook,
+signature and quickly acknowledges the push before refreshing the clone and search index in the background; it also
+rebuilds the saved report when one exists. Without a webhook,
 repositories refresh when a saved report is opened or when a chat request is made, with `POST /api/sync` available
 for an explicit refresh. There is no recurring polling loop.
 

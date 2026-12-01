@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from git import GitCommandError, InvalidGitRepositoryError, Repo
@@ -312,8 +312,28 @@ async def sync(payload: SyncRequest) -> SyncResponse:
     return SyncResponse(repository_url=payload.repository_url, synced_path=str(repository_path.relative_to(ROOT)), summary=analysis["summary"], status=action)
 
 
-@app.post("/api/webhooks/github")
-async def github_push_webhook(request: Request) -> dict[str, str]:
+async def _process_github_push(repository_url: str, payload: dict) -> None:
+    project_id = job_id_for(repository_url)
+    try:
+        await asyncio.to_thread(sync_repository, repository_url)
+        saved_project = _read_saved_projects().get(project_id)
+        cached = _read_report_cache(project_id)
+        if saved_project and cached:
+            title_page = cached.get("response", {}).get("title_page", {})
+            await analyze(AnalyzeRequest(
+                repository_url=repository_url,
+                project_name=saved_project.get("project_name"),
+                team_members=", ".join(title_page.get("team_members", [])),
+                guide_name=title_page.get("guide_name"),
+                college_name=title_page.get("college_name"),
+            ))
+        logger.info("GitHub push synchronized %s at %s", repository_url, payload.get("after", "unknown commit"))
+    except Exception:
+        logger.exception("GitHub push synchronization failed for %s", repository_url)
+
+
+@app.post("/api/webhooks/github", status_code=202)
+async def github_push_webhook(request: Request, background_tasks: BackgroundTasks) -> dict[str, str]:
     """Refresh an indexed repository immediately after a signed GitHub push event."""
     secret = os.environ.get("GITHUB_WEBHOOK_SECRET", "")
     if not secret:
@@ -331,25 +351,8 @@ async def github_push_webhook(request: Request) -> dict[str, str]:
     except (json.JSONDecodeError, AttributeError, ValueError) as error:
         raise HTTPException(status_code=422, detail="Webhook payload does not contain a valid GitHub repository.") from error
 
-    project_id = job_id_for(repository_url)
-    try:
-        await asyncio.to_thread(sync_repository, repository_url)
-        saved_project = _read_saved_projects().get(project_id)
-        cached = _read_report_cache(project_id)
-        if saved_project and cached:
-            title_page = cached.get("response", {}).get("title_page", {})
-            await analyze(AnalyzeRequest(
-                repository_url=repository_url,
-                project_name=saved_project.get("project_name"),
-                team_members=", ".join(title_page.get("team_members", [])),
-                guide_name=title_page.get("guide_name"),
-                college_name=title_page.get("college_name"),
-            ))
-        logger.info("GitHub push synchronized %s at %s", repository_url, payload.get("after", "unknown commit"))
-        return {"status": "synchronized", "repository_url": repository_url}
-    except (GitCommandError, InvalidGitRepositoryError, OSError) as error:
-        logger.exception("GitHub push synchronization failed for %s", repository_url)
-        raise HTTPException(status_code=502, detail="Could not synchronize the pushed repository.") from error
+    background_tasks.add_task(_process_github_push, repository_url, payload)
+    return {"status": "accepted", "repository_url": repository_url}
 
 
 @app.post("/api/analyze", response_model=AnalyzeResponse)
