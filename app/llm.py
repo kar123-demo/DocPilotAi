@@ -17,6 +17,8 @@ load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=True)
 from .rag import build_grounded_context
 
 GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
+DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
+DEFAULT_OLLAMA_MODEL = "llama3.1:8b"
 DEFAULT_GROQ_MODEL_FAST = "openai/gpt-oss-20b"
 DEFAULT_GROQ_MODEL_QUALITY = "openai/gpt-oss-120b"
 DEFAULT_GROQ_MODEL_UML = "openai/gpt-oss-20b"
@@ -24,7 +26,7 @@ DEFAULT_GROQ_MODEL_CHAT = "openai/gpt-oss-20b"
 
 
 def llm_provider() -> str:
-    return "groq"
+    return os.environ.get("LLM_PROVIDER", "groq").strip().lower()
 
 
 def groq_key_source() -> str | None:
@@ -41,13 +43,20 @@ def groq_key_source() -> str | None:
 
 def resolve_model(requested: str | None = None) -> str:
     name = (requested or "").strip()
-    return name or os.environ.get(
+    if name:
+        return name
+    if llm_provider() == "ollama":
+        return os.environ.get("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL)
+    return os.environ.get(
         "GROQ_MODEL_FAST",
         os.environ.get("GROQ_MODEL", DEFAULT_GROQ_MODEL_FAST),
     )
 
 
 def configured_groq_models() -> dict[str, str]:
+    if llm_provider() == "ollama":
+        model = resolve_model()
+        return {role: os.environ.get(f"OLLAMA_MODEL_{role.upper()}", model) for role in ("quality", "fast", "uml", "chat")}
     return {
         "quality": os.environ.get("GROQ_MODEL_QUALITY", DEFAULT_GROQ_MODEL_QUALITY),
         "fast": resolve_model(),
@@ -62,6 +71,19 @@ def chat_model() -> str:
 
 async def llm_ready(requested: str | None = None) -> tuple[bool, str, str | None]:
     model = resolve_model(requested)
+    if llm_provider() == "ollama":
+        base_url = os.environ.get("OLLAMA_BASE_URL", DEFAULT_OLLAMA_BASE_URL).rstrip("/")
+        try:
+            async with httpx.AsyncClient(timeout=2) as client:
+                response = await client.get(f"{base_url}/api/tags")
+            if response.is_error:
+                return False, model, f"Ollama returned HTTP {response.status_code} at {base_url}."
+            installed = {entry.get("name") for entry in response.json().get("models", [])}
+            if model not in installed and f"{model}:latest" not in installed:
+                return False, model, f"Model '{model}' is not installed in Ollama. Run: ollama pull {model}"
+            return True, model, None
+        except (httpx.HTTPError, ValueError) as error:
+            return False, model, f"Cannot reach Ollama at {base_url}: {str(error)[:160]}"
     if os.environ.get("GROQ_API_KEY"):
         return True, model, None
     return False, model, "GROQ_API_KEY is not set in the running server."
@@ -172,7 +194,7 @@ def report_model_assignments(requested: str | None = None) -> dict[str, str]:
     }
     return {
         section_id: os.environ.get(
-            f"GROQ_MODEL_{section_id.upper()}",
+            f"{llm_provider().upper()}_MODEL_{section_id.upper()}",
             group_models[_SECTION_MODEL_GROUP[section_id]],
         )
         for section_id in _SECTION_ORDER
@@ -180,6 +202,9 @@ def report_model_assignments(requested: str | None = None) -> dict[str, str]:
 
 
 def _chat_endpoint() -> tuple[str, dict[str, str], float]:
+    if llm_provider() == "ollama":
+        base_url = os.environ.get("OLLAMA_BASE_URL", DEFAULT_OLLAMA_BASE_URL).rstrip("/")
+        return f"{base_url}/v1/chat/completions", {}, 300
     api_key = os.environ.get("GROQ_API_KEY", "")
     return GROQ_CHAT_URL, {"Authorization": f"Bearer {api_key}"}, 60
 
@@ -191,7 +216,7 @@ async def _chat_completion(
     temperature: float,
 ) -> str:
     url, headers, timeout = _chat_endpoint()
-    resolved = resolve_model(model)
+    resolved = model or resolve_model()
     request_body: dict[str, Any] = {
         "model": resolved,
         "messages": messages,
@@ -207,7 +232,7 @@ async def _chat_completion(
                 json=request_body,
             )
             if response.is_error:
-                if response.status_code in (401, 403):
+                if llm_provider() == "groq" and response.status_code in (401, 403):
                     raise RuntimeError(
                         f"Groq rejected GROQ_API_KEY (HTTP {response.status_code}). "
                         "Replace it in the project .env with a valid Groq API key, then restart the backend."

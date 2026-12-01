@@ -1,17 +1,18 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
 import logging
 import os
 import re
 import shutil
-from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from git import GitCommandError, InvalidGitRepositoryError, Repo
@@ -21,7 +22,7 @@ from .docx_builder import build_report
 from .llm import chat_model, configured_groq_models, generate_narrative_sections, generate_uml_diagrams, groq_key_source, llm_provider, llm_ready, parse_bullets, parse_labeled_paragraphs, report_model_assignments, resolve_model
 from .uml import render_plantuml_png
 from .parser import analyze_repository
-from .rag import build_index, build_project_overview, delete_project_index, index_exists, list_indexed_projects, load_index, retrieve
+from .rag import build_index, build_project_overview, delete_project_index, index_exists, load_index, retrieve
 from .artifacts import write_artifacts
 from .sections import build_technology_stack
 from .utils import build_abbreviations, build_references, job_id_for, read_readme_excerpt, validate_github_url
@@ -46,64 +47,7 @@ def _repository_has_updates(repository_url: str) -> bool:
     return remote_head != repo.head.commit.hexsha
 
 
-async def _sync_changed_repositories() -> None:
-    saved_projects = _read_saved_projects()
-    indexed_projects = dict(list_indexed_projects(INDEX_ROOT))
-    for project_id, project in saved_projects.items():
-        indexed_projects.setdefault(project_id, project.get("repository_url", ""))
-    for project_id, repository_url in indexed_projects.items():
-        if not repository_url:
-            continue
-        try:
-            remote_changed = _repository_has_updates(repository_url)
-            if remote_changed:
-                _, _, action = await asyncio.to_thread(sync_repository, repository_url)
-                logger.info("Automatic repository sync: %s (%s)", repository_url, action)
-            if project_id in saved_projects:
-                cached = _read_report_cache(project_id)
-                repository_path = SYNC_ROOT / project_id
-                report_is_stale = bool(
-                    cached and repository_path.exists()
-                    and cached.get("source_commit") != Repo(repository_path).head.commit.hexsha
-                )
-                if remote_changed or report_is_stale:
-                    title_page = (cached or {}).get("response", {}).get("title_page", {})
-                    request = AnalyzeRequest(
-                        repository_url=repository_url,
-                        project_name=saved_projects[project_id].get("project_name"),
-                        team_members=", ".join(title_page.get("team_members", [])),
-                        guide_name=title_page.get("guide_name"),
-                        college_name=title_page.get("college_name"),
-                    )
-                    await analyze(request)
-        except Exception as error:
-            logger.warning("Automatic repository sync failed for %s: %s", repository_url, error)
-
-
-async def _automatic_sync_loop() -> None:
-    interval = max(60, int(os.environ.get("REPO_SYNC_INTERVAL_SECONDS", "300")))
-    while True:
-        try:
-            await _sync_changed_repositories()
-        except Exception:
-            logger.exception("Automatic repository sync cycle failed")
-        await asyncio.sleep(interval)
-
-
-@asynccontextmanager
-async def lifespan(_: FastAPI):
-    sync_task = asyncio.create_task(_automatic_sync_loop())
-    try:
-        yield
-    finally:
-        sync_task.cancel()
-        try:
-            await sync_task
-        except asyncio.CancelledError:
-            pass
-
-
-app = FastAPI(title="AI Docs Generator", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="AI Docs Generator", version="1.0.0")
 # The React app lives in /frontend. During development run it separately with
 # `npm run dev` (it proxies /api to this server on port 8000, see vite.config.js).
 # For a single-process deployment, `npm run build` produces frontend/dist, which
@@ -208,6 +152,7 @@ async def status() -> dict[str, object]:
         "llm_status": error,
         "groq_configured": groq_configured,
         "groq_key_source": groq_key_source(),
+        "available_providers": ["groq", "ollama"],
     }
 
 
@@ -365,6 +310,46 @@ async def sync(payload: SyncRequest) -> SyncResponse:
     except GitCommandError as error:
         raise HTTPException(status_code=400, detail="Unable to synchronize this public repository. Confirm its URL and accessibility.") from error
     return SyncResponse(repository_url=payload.repository_url, synced_path=str(repository_path.relative_to(ROOT)), summary=analysis["summary"], status=action)
+
+
+@app.post("/api/webhooks/github")
+async def github_push_webhook(request: Request) -> dict[str, str]:
+    """Refresh an indexed repository immediately after a signed GitHub push event."""
+    secret = os.environ.get("GITHUB_WEBHOOK_SECRET", "")
+    if not secret:
+        raise HTTPException(status_code=503, detail="GitHub webhook secret is not configured.")
+    raw_body = await request.body()
+    supplied_signature = request.headers.get("X-Hub-Signature-256", "")
+    expected_signature = "sha256=" + hmac.new(secret.encode(), raw_body, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(supplied_signature, expected_signature):
+        raise HTTPException(status_code=401, detail="Invalid GitHub webhook signature.")
+    if request.headers.get("X-GitHub-Event") != "push":
+        return {"status": "ignored", "reason": "Only push events trigger synchronization."}
+    try:
+        payload = json.loads(raw_body)
+        repository_url = validate_github_url(payload.get("repository", {}).get("html_url", ""))
+    except (json.JSONDecodeError, AttributeError, ValueError) as error:
+        raise HTTPException(status_code=422, detail="Webhook payload does not contain a valid GitHub repository.") from error
+
+    project_id = job_id_for(repository_url)
+    try:
+        await asyncio.to_thread(sync_repository, repository_url)
+        saved_project = _read_saved_projects().get(project_id)
+        cached = _read_report_cache(project_id)
+        if saved_project and cached:
+            title_page = cached.get("response", {}).get("title_page", {})
+            await analyze(AnalyzeRequest(
+                repository_url=repository_url,
+                project_name=saved_project.get("project_name"),
+                team_members=", ".join(title_page.get("team_members", [])),
+                guide_name=title_page.get("guide_name"),
+                college_name=title_page.get("college_name"),
+            ))
+        logger.info("GitHub push synchronized %s at %s", repository_url, payload.get("after", "unknown commit"))
+        return {"status": "synchronized", "repository_url": repository_url}
+    except (GitCommandError, InvalidGitRepositoryError, OSError) as error:
+        logger.exception("GitHub push synchronization failed for %s", repository_url)
+        raise HTTPException(status_code=502, detail="Could not synchronize the pushed repository.") from error
 
 
 @app.post("/api/analyze", response_model=AnalyzeResponse)

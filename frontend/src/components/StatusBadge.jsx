@@ -11,7 +11,7 @@ export default function StatusBadge({ status }) {
   return (
     <div className={`status-badge ${ready ? "ready" : "missing"}`}>
       <span className="status-dot" />
-      {ready ? "Model activated" : "Model not activated"}
+      {ready ? `${status.provider === "ollama" ? "Local Ollama" : "Groq"} model ready` : `${status.provider === "ollama" ? "Ollama" : "Groq"} model unavailable`}
     </div>
   );
 }
