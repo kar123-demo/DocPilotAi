@@ -1,6 +1,9 @@
 export default function ModelSelector({ provider, onChange, status }) {
   return (
-    <div className="model-choice">
+    <div
+      className="model-choice"
+      title={status?.provider === provider ? status.llm_status || `${provider === "groq" ? "Groq AI" : "Ollama local"} is ready.` : "Checking model availability…"}
+    >
       <div className="model-choice-buttons" role="group" aria-label="Choose a model provider">
         <button
           type="button"
@@ -19,12 +22,6 @@ export default function ModelSelector({ provider, onChange, status }) {
           Local
         </button>
       </div>
-      <span className="model-choice-caption">
-        {provider === "groq" ? "Groq AI" : "Ollama local"}
-        {status?.provider === provider && !status.llm_configured && status.llm_status
-          ? ` · ${status.llm_status}`
-          : ""}
-      </span>
     </div>
   );
 }

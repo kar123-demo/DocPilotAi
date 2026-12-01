@@ -111,9 +111,9 @@ body {
 .model-controls {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 14px;
 }
-.model-choice { min-width: 138px; }
+.model-choice { flex: 0 0 auto; }
 .model-choice-buttons {
   display: inline-flex;
   padding: 3px;
@@ -133,16 +133,6 @@ body {
 .model-choice-buttons button.selected {
   color: #fff;
   background: #5145bd;
-}
-.model-choice-caption {
-  display: block;
-  max-width: 220px;
-  margin: 4px 0 0 4px;
-  overflow: hidden;
-  color: var(--muted);
-  font-size: 10px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .status-badge {
